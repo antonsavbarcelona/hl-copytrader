@@ -39,6 +39,10 @@ const HIST_S: f64 = 7200.0;
 const FIX_2026_11_18: (f64, f64, f64) = (9607.36008537, -5002.0, 9049.41);
 /// The 2026-11-24 withdrawal taken off by the dollars (the saved hwm, the flows after it, the flow, the equity before it).
 const FIX_2026_11_24: (f64, f64, f64, f64) = (14567.359532, -12006.0, -2002.0, 4197.809941);
+/// The peak set to the equity once, the risk back to full (2026-11-30, the user's call after $1,000 more out: "возобнови риск
+/// 2%"; cut since 2026-11-28 04:38 at 11.7% under $2,387): the first check after the start with the ledger read and an
+/// equity reading; `Saved::reset_at` marks it done. A later reset: a later stamp here.
+const PEAK_RESET_AT: f64 = 1_796_040_000.0;
 
 /// What the guard keeps over a restart.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -50,6 +54,9 @@ pub(crate) struct Saved {
     /// The ledger read up to (ms).
     pub(crate) ledger_ms: f64,
     pub(crate) cut: bool,
+    /// The last `PEAK_RESET_AT` done (0: none).
+    #[serde(default)]
+    pub(crate) reset_at: f64,
 }
 
 #[derive(Debug, Default)]
@@ -134,6 +141,19 @@ impl Guard {
         }
         let before = hwm + flows - out; // the peak before the flow
         self.s.hwm = before * (e + out) / e - flows;
+        true
+    }
+
+    /// The peak set to the equity now and the risk full, once a `PEAK_RESET_AT` (an equity read): whether it was done now.
+    fn reset_peak(&mut self) -> bool {
+        if self.s.reset_at >= PEAK_RESET_AT || self.last_eq <= 0.0 {
+            return false;
+        }
+        self.s.hwm = self.last_eq - self.s.flows;
+        self.s.cut = false;
+        self.s.reset_at = PEAK_RESET_AT;
+        self.streak = 0;
+        self.prev_net = None;
         true
     }
 
@@ -280,10 +300,17 @@ async fn check(cfg: &Config, store: &Store, api: &Api, me: &str) {
             }
             // a ledger entry later than its read (the clocks): counted up to it
             let upto = flows.iter().map(|x| x.0).fold(upto_ms, f64::max);
-            with(|g| {
+            let reset = with(|g| {
                 g.flowed(&flows, upto);
                 g.count(upto_ms / 1000.0 - 5.0);
+                g.reset_peak().then(|| (g.peak(), g.last_eq))
             });
+            if let Some((peak, eq)) = reset {
+                let ev = json!({"kind": "guard", "what": "peak_reset", "peak": peak, "equity": eq, "scale": 1.0, "at": now()});
+                log!("guard: {ev}");
+                crate::notify::send(format!("✅ пик просадки сброшен на текущий депозит ${eq:.0}: риск новых сделок полный (2%)"));
+                store.event(ev);
+            }
         }
         Err(e) => log!("guard: the ledger not read: {e:#}"),
     }
@@ -485,6 +512,24 @@ mod tests {
         // once: the state it left no longer matches
         assert!(!x.fix_2026_11_18());
         assert!(!g(10_000.0, 0.0).fix_2026_11_18());
+    }
+
+    #[test]
+    fn the_peak_reset_sets_the_peak_to_the_equity_and_the_risk_full_once() {
+        let mut x = g(14_393.02, -13_007.0);
+        x.s.cut = true;
+        assert!(!x.reset_peak(), "no equity read yet");
+        x.seen(1.0, 1_100.0);
+        assert!(x.reset_peak());
+        assert!((x.peak() - 1_100.0).abs() < 1e-9 && !x.s.cut && x.dd() == 0.0 && x.s.reset_at == PEAK_RESET_AT);
+        // done: not again over a restart (the saved stamp)
+        let s: Saved = serde_json::from_value(serde_json::to_value(&x.s).unwrap()).unwrap();
+        let mut y = Guard { s, ..Default::default() };
+        y.seen(2.0, 900.0);
+        assert!(!y.reset_peak() && (y.peak() - 1_100.0).abs() < 1e-9);
+        // an old saved state without the stamp reads as 0
+        let old: Saved = serde_json::from_value(json!({"hwm": 1.0, "flows": 0.0, "ledger_ms": 0.0, "cut": true})).unwrap();
+        assert_eq!(old.reset_at, 0.0);
     }
 
     #[test]

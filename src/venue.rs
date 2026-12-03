@@ -58,6 +58,11 @@ impl Venue {
         Ok(Venue { ex: self.ex.for_sub(addr)?, account: addr.to_lowercase(), lev_set: Default::default(), isolated: Default::default(), ..self.clone() })
     }
 
+    /// A sub-account's venue back to the live account `main` (its resting orders: `release`).
+    pub(crate) fn for_main(&self, main: &str) -> Venue {
+        Venue { ex: self.ex.for_own(), account: main.to_lowercase(), lev_set: Default::default(), isolated: Default::default(), ..self.clone() }
+    }
+
     pub(crate) async fn mid(&self, coin: &str) -> Result<f64> {
         if self.ex.mainnet() {
             if let Some(m) = self.books.as_ref().and_then(|b| b.read().unwrap().get(coin).and_then(crate::ws::Book::mid)) {
@@ -168,7 +173,7 @@ impl Venue {
     }
 
     /// The weakest resting orders off until `need` $ of margin is freed; the margin freed.
-    async fn release(&self, need: f64) -> f64 {
+    pub(crate) async fn release(&self, need: f64) -> f64 {
         let mut freed = 0.0;
         while freed < need {
             let next = {
@@ -603,6 +608,11 @@ static RELEASE: Mutex<Vec<(String, u64, f64)>> = Mutex::new(Vec::new());
 /// The wick's resting orders, the weakest first (each minute).
 pub(crate) fn set_release(v: Vec<(String, u64, f64)>) {
     *RELEASE.lock().unwrap() = v;
+}
+
+/// An HL `sendAsset` refusal for the balance (the live account's USDC held by its resting orders).
+pub(crate) fn no_balance(e: &str) -> bool {
+    e.contains("Insufficient balance")
 }
 
 /// An HL refusal for the margin.

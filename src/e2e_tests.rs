@@ -116,6 +116,25 @@ async fn a_margin_refusal_takes_the_weakest_resting_orders_off_and_tries_once_mo
     let (got, _, _) = v.market("E2H", 1.0, false).await.unwrap();
     assert!(close(got, 1.0));
     assert_eq!(f.order(bid).unwrap().status, "canceled");
+    // a move to the shorts' sub-account refused for the balance (the live account's USDC held by its bids): the
+    // weakest bid off on the live account (not for the sub-account), then sent once more (here: one test, the list global)
+    let bid2 = match v.limit("E2H2", 1.0, 44.0, false, "Gtc").await.unwrap() {
+        crate::venue::Placed::Resting(o) => o,
+        _ => panic!("the bid should rest"),
+    };
+    crate::venue::set_release(vec![("E2H2".into(), bid2, 1_000.0)]);
+    f.with(|s| s.balance_refusals = 1);
+    f.with(|s| s.account_value = Some(0.0));
+    let sub = crate::sub::venue(&v).unwrap();
+    let m = crate::sub::Mover::for_test(&f.base, "0x00000000000000000000000000000000000000aa");
+    let n = f.with(|s| s.bodies.len());
+    crate::sub::fund(&sub, Some(&m), 50.0).await.unwrap();
+    assert_eq!(f.order(bid2).unwrap().status, "canceled");
+    let sent = f.with(|s| s.bodies[n..].to_vec());
+    let cancel = sent.iter().find(|b| b["action"]["type"] == "cancel").expect("cancelled");
+    assert!(cancel["vaultAddress"].is_null(), "the live account's bid: {cancel}");
+    assert_eq!(sent.iter().filter(|b| b["action"]["type"] == "sendAsset").count(), 2, "refused, then sent");
+    assert_eq!(f.with(|s| s.account_value), Some(53.0));
     crate::venue::set_release(vec![]);
 }
 

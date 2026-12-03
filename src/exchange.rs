@@ -256,6 +256,11 @@ impl Exchange {
         Ok(Self { vault: Some((b, format!("0x{}", hex::encode(b)))), ..self.clone() })
     }
 
+    /// The same key's actions for its own account (a sub-account's `Exchange` back to the account's).
+    pub fn for_own(&self) -> Self {
+        Self { vault: None, ..self.clone() }
+    }
+
     pub fn mainnet(&self) -> bool {
         self.mainnet
     }

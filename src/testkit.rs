@@ -85,6 +85,8 @@ pub(crate) struct State {
     pub(crate) bodies: Vec<Value>,
     /// the sends (`sendAsset`) refused
     pub(crate) refuse_sends: bool,
+    /// the next sends refused for the balance (the live account's USDC held by its resting orders)
+    pub(crate) balance_refusals: u32,
 }
 
 #[derive(Clone)]
@@ -256,6 +258,10 @@ impl State {
             "sendAsset" => {
                 if self.refuse_sends {
                     return json!({"status": "err", "response": "Must deposit before performing actions. (the fake's fault)"});
+                }
+                if self.balance_refusals > 0 {
+                    self.balance_refusals -= 1;
+                    return json!({"status": "err", "response": "Insufficient balance for token transfer"});
                 }
                 let x = n(&a["amount"]) * if a["fromSubAccount"].as_str().unwrap_or("").is_empty() { 1.0 } else { -1.0 };
                 self.account_value = Some(self.account_value.unwrap_or(1000.0) + x);

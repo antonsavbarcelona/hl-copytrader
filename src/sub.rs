@@ -6,7 +6,8 @@
 //! The money: the live account is unified (one USDC: a `subAccountTransfer` is refused there, "Action disabled when
 //! unified account is active"), and its API wallet (`LIVE_KEY`) trades for the sub-account but moves no money. So the
 //! account's own key (`MAIN_KEY`) signs a `sendAsset`: the live account's spot USDC to the sub-account's perps before a
-//! short (`fund`: its margin and its loss to the resting stop over what is free there), the sub-account's free USDC
+//! short (`fund`: its margin and its loss to the resting stop over what is free there; refused for the balance, the
+//! live account's weakest resting orders taken off for it and once more), the sub-account's free USDC
 //! over `keep` back after (`sweep`). Without `MAIN_KEY` nothing moves: a short goes on what is there, or is skipped and
 //! told. Each move is told in the chat.
 //!
@@ -130,8 +131,18 @@ pub(crate) async fn fund(v: &Venue, m: Option<&Mover>, need: f64) -> Result<()> 
         bail!("на шорт-аккаунте свободно ${have:.0}, нужно ${need:.0}; MAIN_KEY не задан, перевести не могу");
     };
     let x = ((need - have) * PAD).max(MIN_MOVE).ceil();
-    m.send(SendAsset { destination: v.account.clone(), source_dex: "spot".into(), destination_dex: String::new(), token: USDC.into(),
-        amount: amount(x), from_sub_account: String::new(), nonce: 0 }).await.context("перевод на шорт-аккаунт")?;
+    let send = || m.send(SendAsset { destination: v.account.clone(), source_dex: "spot".into(), destination_dex: String::new(), token: USDC.into(),
+        amount: amount(x), from_sub_account: String::new(), nonce: 0 });
+    match send().await {
+        // the live account's USDC held by the wick's resting orders (2026-12-03: $1,025 of $1,074 held, BNB / EIGEN's
+        // breakout shorts skipped): the weakest of them off for it, then once more, as a market entry there does
+        Err(e) if crate::venue::no_balance(&format!("{e:#}")) => {
+            let freed = v.for_main(&m.main).release(x * PAD).await;
+            log!("sub: no balance for ${x:.0} to the short account: {freed:.2} of the resting orders' margin taken off, once more");
+            send().await.context("перевод на шорт-аккаунт")?;
+        }
+        r => r.context("перевод на шорт-аккаунт")?,
+    }
     add_equity(x);
     log!("sub: ${x:.0} to the short account (free ${have:.2}, need ${need:.2})");
     crate::notify::send(format!("💸 на шорт-аккаунт ${x:.0} с основного (там было свободно ${have:.0}, нужно ${need:.0})"));

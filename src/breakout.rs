@@ -419,7 +419,9 @@ pub async fn start(cfg: &Config, store: Store) -> Result<()> {
             if mover.is_none() {
                 log!("{}: MAIN_KEY not set: nothing moves to the short account, a short goes on what is there", s.kind);
             }
-            keepers.insert(s.kind, Keeper::new(crate::sub::venue(&venue)?, false, cfg.clone(), store.clone(), s.kind, message, HeldIn::Hours));
+            let v = crate::sub::venue(&venue)?;
+            let u = crate::sub::unified(&v).await;
+            keepers.insert(s.kind, Keeper::new(v, u, cfg.clone(), store.clone(), s.kind, message, HeldIn::Hours));
             subs.insert(s.kind, mover);
         } else {
             keepers.insert(s.kind, Keeper::new(venue.clone(), unified, cfg.clone(), store.clone(), s.kind, message, HeldIn::Hours));

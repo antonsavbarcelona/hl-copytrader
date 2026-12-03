@@ -432,7 +432,9 @@ async fn launch(cfg: &Config, store: Store, p: Params) -> Result<()> {
         if mover.is_none() {
             log!("{}: MAIN_KEY not set: nothing moves to the short account, a short goes on what is there", p.kind);
         }
-        (crate::sub::venue(&venue)?, false, Some(mover))
+        let v = crate::sub::venue(&venue)?;
+        let u = crate::sub::unified(&v).await;
+        (v, u, Some(mover))
     } else {
         (venue, unified, None)
     };

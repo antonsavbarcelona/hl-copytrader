@@ -113,8 +113,24 @@ fn amount(x: f64) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-/// The sub-account's free USDC (its perps' withdrawable) and value.
+/// Whether the sub-account is unified (one USDC on spot for every dex: 2026-12-03 it was, the perps' withdrawable ~$1
+/// and account value ~$70 - the positions' margin - while $568 of its $637 USDC lay free; each short sent its whole
+/// need over again, the live account ran dry ("Insufficient balance"), nothing swept back, and the family's equity
+/// (the guard: a 38% drawdown read, the risk cut) counted it at $70). Unread: as not.
+pub(crate) async fn unified(v: &Venue) -> bool {
+    v.ex.info(json!({"type": "userAbstraction", "user": v.account})).await.map(|x| x == "unifiedAccount").unwrap_or(false)
+}
+
+/// The sub-account's free USDC and value: unified, its spot USDC less the hold and the value as the live account's
+/// is read (`venue::equity_of`); else its perps' withdrawable and account value.
 async fn free(v: &Venue) -> Result<(f64, f64)> {
+    if unified(v).await {
+        let spot = v.ex.info(json!({"type": "spotClearinghouseState", "user": v.account})).await?;
+        let have = spot["balances"].as_array().into_iter().flatten().find(|b| b["coin"] == "USDC")
+            .map_or(0.0, |b| num(&b["total"]) - num(&b["hold"]));
+        let (value, _) = crate::venue::equity_of(&v.ex, &v.account, true).await?;
+        return Ok((have.max(0.0), value));
+    }
     let st = v.ex.info(json!({"type": "clearinghouseState", "user": v.account})).await?;
     Ok((num(&st["withdrawable"]), num(&st["marginSummary"]["accountValue"])))
 }
@@ -224,6 +240,23 @@ mod tests {
         f.with(|s| s.refuse_sends = true);
         assert!(fund(&v, Some(&m), 500.0).await.is_err());
         assert_eq!(equity(), 20.0);
+    }
+
+    #[tokio::test]
+    async fn a_unified_sub_account_counts_its_spot_usdc() {
+        // 2026-12-03: the perps' value $70 (the margin), the spot's USDC $637 of it $68 held
+        let f = FakeHl::start(&[("SBC", 2, 10, 100.0)]).await;
+        f.with(|s| {
+            s.account_value = Some(70.0);
+            s.spot_usdc = Some((637.0, 68.0));
+        });
+        let v = venue(&f.venue()).unwrap();
+        let m = Mover::for_test(&f.base, "0x00000000000000000000000000000000000000aa");
+        assert!(unified(&v).await);
+        fund(&v, Some(&m), 300.0).await.unwrap();
+        assert!(f.with(|s| s.actions.is_empty()), "$569 free there: nothing sent");
+        assert_eq!(equity(), 639.0);
+        assert_eq!(sweep(&v, Some(&m), 50.0).await.unwrap(), 519.0);
     }
 
     #[tokio::test]

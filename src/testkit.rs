@@ -87,6 +87,8 @@ pub(crate) struct State {
     pub(crate) refuse_sends: bool,
     /// the next sends refused for the balance (the live account's USDC held by its resting orders)
     pub(crate) balance_refusals: u32,
+    /// a unified account's spot USDC (total, hold); None: not unified
+    pub(crate) spot_usdc: Option<(f64, f64)>,
 }
 
 #[derive(Clone)]
@@ -216,7 +218,12 @@ impl State {
                 d.dedup();
                 Value::Array(std::iter::once(Value::Null).chain(d.into_iter().map(|n| json!({"name": n}))).collect())
             }
-            "userAbstraction" => json!("default"),
+            // sent as the JSON string (a Value::String goes out raw)
+            "userAbstraction" => json!(if self.spot_usdc.is_some() { "\"unifiedAccount\"" } else { "\"default\"" }),
+            "spotClearinghouseState" => {
+                let (t, h) = self.spot_usdc.unwrap_or((0.0, 0.0));
+                json!({"balances": [{"coin": "USDC", "token": 0, "total": t.to_string(), "hold": h.to_string()}]})
+            }
             "orderStatus" => {
                 let oid = q["oid"].as_u64().unwrap_or(0);
                 let Some(o) = self.orders.get(&oid).cloned() else { return json!({"status": "unknownOid"}) };

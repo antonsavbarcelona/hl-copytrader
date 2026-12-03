@@ -121,24 +121,24 @@ pub(crate) async fn unified(v: &Venue) -> bool {
     v.ex.info(json!({"type": "userAbstraction", "user": v.account})).await.map(|x| x == "unifiedAccount").unwrap_or(false)
 }
 
-/// The sub-account's free USDC and value: unified, its spot USDC less the hold and the value as the live account's
-/// is read (`venue::equity_of`); else its perps' withdrawable and account value.
-async fn free(v: &Venue) -> Result<(f64, f64)> {
+/// The sub-account's free USDC and value, and whether it is unified: unified, its spot USDC less the hold and the
+/// value as the live account's is read (`venue::equity_of`); else its perps' withdrawable and account value.
+async fn free(v: &Venue) -> Result<(f64, f64, bool)> {
     if unified(v).await {
         let spot = v.ex.info(json!({"type": "spotClearinghouseState", "user": v.account})).await?;
         let have = spot["balances"].as_array().into_iter().flatten().find(|b| b["coin"] == "USDC")
             .map_or(0.0, |b| num(&b["total"]) - num(&b["hold"]));
         let (value, _) = crate::venue::equity_of(&v.ex, &v.account, true).await?;
-        return Ok((have.max(0.0), value));
+        return Ok((have.max(0.0), value, true));
     }
     let st = v.ex.info(json!({"type": "clearinghouseState", "user": v.account})).await?;
-    Ok((num(&st["withdrawable"]), num(&st["marginSummary"]["accountValue"])))
+    Ok((num(&st["withdrawable"]), num(&st["marginSummary"]["accountValue"]), false))
 }
 
 /// At least `need` $ free on the sub-account `v` before a trade: the shortfall (and `PAD`) sent from the live account's
 /// spot by `m`; Err (the trade skipped) when it is short and nothing may move or the move failed.
 pub(crate) async fn fund(v: &Venue, m: Option<&Mover>, need: f64) -> Result<()> {
-    let (have, value) = free(v).await?;
+    let (have, value, _) = free(v).await?;
     set_equity(value);
     if have >= need {
         return Ok(());
@@ -169,14 +169,16 @@ pub(crate) async fn fund(v: &Venue, m: Option<&Mover>, need: f64) -> Result<()> 
 /// The sub-account's free USDC over `keep` back to the live account's spot (a move under `MIN_MOVE` not made); the $
 /// moved. Nothing without `m`.
 pub(crate) async fn sweep(v: &Venue, m: Option<&Mover>, keep: f64) -> Result<f64> {
-    let (have, value) = free(v).await?;
+    let (have, value, unified) = free(v).await?;
     set_equity(value);
     let Some(m) = m else { return Ok(0.0) };
     let x = ((have - keep).min(value - keep) * 100.0).floor() / 100.0;
     if x < MIN_MOVE {
         return Ok(0.0);
     }
-    m.send(SendAsset { destination: m.main.clone(), source_dex: String::new(), destination_dex: "spot".into(), token: USDC.into(),
+    m.send(SendAsset { destination: m.main.clone(),
+        // a unified one sends from its spot only (2026-12-03: "Unified account only supports sending assets through spot")
+        source_dex: if unified { "spot".into() } else { String::new() }, destination_dex: "spot".into(), token: USDC.into(),
         amount: amount(x), from_sub_account: v.account.clone(), nonce: 0 }).await.context("возврат с шорт-аккаунта")?;
     add_equity(-x);
     log!("sub: ${x:.2} back to the main account (free ${have:.2}, kept ${keep:.2})");
@@ -257,6 +259,8 @@ mod tests {
         assert!(f.with(|s| s.actions.is_empty()), "$569 free there: nothing sent");
         assert_eq!(equity(), 639.0);
         assert_eq!(sweep(&v, Some(&m), 50.0).await.unwrap(), 519.0);
+        let a = f.with(|s| s.actions.pop().unwrap());
+        assert_eq!((a["sourceDex"].as_str(), a["destinationDex"].as_str(), a["amount"].as_str()), (Some("spot"), Some("spot"), Some("519")));
     }
 
     #[tokio::test]

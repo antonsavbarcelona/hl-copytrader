@@ -137,7 +137,8 @@ pub(crate) async fn fund(v: &Venue, m: Option<&Mover>, need: f64) -> Result<()> 
         // the live account's USDC held by the wick's resting orders (2026-12-03: $1,025 of $1,074 held, BNB / EIGEN's
         // breakout shorts skipped): the weakest of them off for it, then once more, as a market entry there does
         Err(e) if crate::venue::no_balance(&format!("{e:#}")) => {
-            let freed = v.for_main(&m.main).release(x * PAD).await;
+            // 1.5x: by hand that day the bids' margin as counted freed ~$310, the spot's free USDC rose ~$237
+            let freed = v.for_main(&m.main).release(x * 1.5).await;
             log!("sub: no balance for ${x:.0} to the short account: {freed:.2} of the resting orders' margin taken off, once more");
             send().await.context("перевод на шорт-аккаунт")?;
         }

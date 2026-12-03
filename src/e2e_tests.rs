@@ -134,6 +134,10 @@ async fn a_margin_refusal_takes_the_weakest_resting_orders_off_and_tries_once_mo
     let cancel = sent.iter().find(|b| b["action"]["type"] == "cancel").expect("cancelled");
     assert!(cancel["vaultAddress"].is_null(), "the live account's bid: {cancel}");
     assert_eq!(sent.iter().filter(|b| b["action"]["type"] == "sendAsset").count(), 2, "refused, then sent");
+    // refused again right after the cancels (a "null"): tried once more
+    f.with(|s| { s.balance_refusals = 2; s.account_value = Some(0.0); });
+    crate::sub::fund(&sub, Some(&m), 50.0).await.unwrap();
+    assert_eq!(f.with(|s| s.account_value), Some(53.0));
     assert_eq!(f.with(|s| s.account_value), Some(53.0));
     crate::venue::set_release(vec![]);
 }

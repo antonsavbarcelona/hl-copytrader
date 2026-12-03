@@ -34,6 +34,11 @@ const USDC: &str = "USDC:0x6d1e7cde53ba9467b783cb7c530ce054";
 const MIN_MOVE: f64 = 5.0;
 /// Moved over the shortfall: the margin's rounding and a mark's move between the read and the order.
 const PAD: f64 = 1.05;
+/// Between the tries of a move refused for the balance (the cancels settling).
+#[cfg(not(test))]
+const RETRY_MS: u64 = 1000;
+#[cfg(test)]
+const RETRY_MS: u64 = 1;
 
 /// Whether `kind` trades on the sub-account.
 pub(crate) fn on_sub(kind: &str) -> bool {
@@ -156,7 +161,29 @@ pub(crate) async fn fund(v: &Venue, m: Option<&Mover>, need: f64) -> Result<()> 
             // 1.5x: by hand that day the bids' margin as counted freed ~$310, the spot's free USDC rose ~$237
             let freed = v.for_main(&m.main).release(x * 1.5).await;
             log!("sub: no balance for ${x:.0} to the short account: {freed:.2} of the resting orders' margin taken off, once more");
-            send().await.context("перевод на шорт-аккаунт")?;
+            // the send right after the cancels answered "null" (2026-12-03 20:01 LINK / ADA: not made; 12:01 one made):
+            // a second for the cancels to settle, the sub-account read before each try (a send made after all: done)
+            let mut last = None;
+            for _ in 0..3 {
+                tokio::time::sleep(std::time::Duration::from_millis(RETRY_MS)).await;
+                if free(v).await.is_ok_and(|(h, _, _)| h >= need) {
+                    last = None;
+                    break;
+                }
+                match send().await {
+                    Ok(_) => {
+                        last = None;
+                        break;
+                    }
+                    Err(e) => {
+                        log!("sub: the move to the short account once more: {e:#}");
+                        last = Some(e);
+                    }
+                }
+            }
+            if let Some(e) = last {
+                return Err(e).context("перевод на шорт-аккаунт");
+            }
         }
         r => r.context("перевод на шорт-аккаунт")?,
     }

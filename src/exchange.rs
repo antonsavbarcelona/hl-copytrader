@@ -221,6 +221,12 @@ pub fn address(key: &SigningKey) -> String {
 
 /// Cloned freely: the clones share the connection pool and the nonces (orders in flight at once
 /// on several coins still get distinct ones).
+/// The process's one nonce sequence: every `Exchange` made (each strategy makes its own from `LIVE_KEY`) draws from
+/// it, so two of the same key never send one nonce (2026-12-03 11:15:15 the RSI dip's WLFI exit refused "duplicate
+/// nonce" in the same millisecond as another strategy's action, its stop and take already off; 2026-11-11 once too).
+/// One sequence over the keys is still increasing for each.
+static NONCES: std::sync::LazyLock<std::sync::Arc<std::sync::atomic::AtomicU64>> = std::sync::LazyLock::new(Default::default);
+
 #[derive(Clone)]
 pub struct Exchange {
     http: reqwest::Client,
@@ -237,7 +243,7 @@ impl Exchange {
         let bytes = hex::decode(key_hex.trim().trim_start_matches("0x")).context("key is not hex")?;
         let key = SigningKey::from_slice(&bytes).context("not a private key")?;
         let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).build()?;
-        Ok(Self { http, base: base.trim_end_matches('/').to_string(), key, mainnet: base.contains("api.hyperliquid.xyz"), last_nonce: Default::default(), vault: None })
+        Ok(Self { http, base: base.trim_end_matches('/').to_string(), key, mainnet: base.contains("api.hyperliquid.xyz"), last_nonce: NONCES.clone(), vault: None })
     }
 
     /// The server's base URL.
@@ -339,6 +345,13 @@ impl Exchange {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn two_exchanges_of_one_key_share_the_nonces() {
+        let k = format!("0x{}", "22".repeat(32));
+        let (a, b) = (super::Exchange::new("http://x", &k).unwrap(), super::Exchange::new("http://y", &k).unwrap());
+        assert!(std::sync::Arc::ptr_eq(&a.last_nonce, &b.last_nonce));
+    }
+
     use super::*;
 
     #[test]

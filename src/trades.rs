@@ -224,6 +224,11 @@ fn coin_fits(held: &[(String, f64, f64)], kind: &str, dir: f64, per_coin: usize)
 /// risks with it within `FAMILY_RISK_CAP_PCT` (40, V77: at 5% a trade it skipped 17 trades in 16.8 months; all the
 /// stops at once lose 40% at most, far from a liquidation; was 20; 0: no cap) of the equity (the deposit's
 /// simultaneous risk; each strategy keeps its own slots besides).
+/// The asset a coin trades, whichever dex lists it: "xyz:SOXL" and "io:SOXL" -> "SOXL".
+pub(crate) fn asset_of(coin: &str) -> &str {
+    coin.split_once(':').map_or(coin, |(_, a)| a)
+}
+
 pub(crate) fn can_open(coin: &str, kind: &str, dir: f64, risk: f64) -> bool {
     // a coin halted or jumped across a gap: no new trade a day (`halt`)
     if crate::halt::paused(coin) {
@@ -238,6 +243,14 @@ pub(crate) fn can_open(coin: &str, kind: &str, dir: f64, risk: f64) -> bool {
          // a coin's place: the same account's trades only (a short on the sub-account takes no long's place: `sub`)
          coin_fits(&m.get(coin).into_iter().flatten().filter(|k| crate::sub::on_sub(&k.0) == crate::sub::on_sub(kind)).cloned().collect::<Vec<_>>(), kind, dir, per_coin()))
     });
+    // one asset, one dex (2026-12-03 night, the user's call: "двойной риск это нихуя не норм"): xyz:SOXL and io:SOXL are
+    // one fund, both bought on the semis' -10% (the wkd dip, -$21 and -$22 at the stop): no trade on a coin while the
+    // same asset under another dex's name is held on the same account
+    let twin = g.as_ref().is_some_and(|m| m.iter().any(|(c, v)| c != coin && asset_of(c) == asset_of(coin)
+        && v.iter().any(|k| crate::sub::on_sub(&k.0) == crate::sub::on_sub(kind))));
+    if twin {
+        return false;
+    }
     // the crash cap (crate::clusters): in a crash a dip buyer opens no more than the cap in one cluster of coins
     let crowded = crate::clusters::capped_kind(kind) && crate::clusters::cap() > 0 && crate::clusters::crash() && {
         let cl = crate::clusters::cluster_of(coin);
@@ -536,6 +549,20 @@ pub(crate) async fn gone(v: &Venue, t: &Trade, held: f64, kind: &str) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_asset_is_held_on_one_dex_only() {
+        uncapped();
+        assert_eq!((asset_of("xyz:SOXL"), asset_of("io:SOXL"), asset_of("BTC")), ("SOXL", "SOXL", "BTC"));
+        register("xyz:TWNA", "wkd", 10.0, 1.0);
+        assert!(!can_open("io:TWNA", "wkd", 1.0, 1.0), "the same fund on another dex");
+        assert!(!can_open("io:TWNA", "wick", 1.0, 1.0), "any strategy");
+        assert!(!can_open("TWNA", "dip", 1.0, 1.0), "the main dex's too");
+        assert!(can_open("io:TWNB", "wkd", 1.0, 1.0), "another asset");
+        assert!(can_open("io:TWNA", "squeeze_short", -1.0, 1.0), "the sub-account's short: another account");
+        unregister("xyz:TWNA", "wkd");
+        assert!(can_open("io:TWNA", "wkd", 1.0, 1.0));
+    }
 
     #[test]
     fn the_isolated_leverage() {

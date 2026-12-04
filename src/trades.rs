@@ -224,9 +224,16 @@ fn coin_fits(held: &[(String, f64, f64)], kind: &str, dir: f64, per_coin: usize)
 /// risks with it within `FAMILY_RISK_CAP_PCT` (40, V77: at 5% a trade it skipped 17 trades in 16.8 months; all the
 /// stops at once lose 40% at most, far from a liquidation; was 20; 0: no cap) of the equity (the deposit's
 /// simultaneous risk; each strategy keeps its own slots besides).
-/// The asset a coin trades, whichever dex lists it: "xyz:SOXL" and "io:SOXL" -> "SOXL".
+/// One asset under two tickers (the dexes' descriptions, 2026-12-04): the leveraged ETF of one stock with the stock
+/// (MUU 2x Micron, SNXX 2x Sandisk, NVDL 2x NVIDIA), one company's share and ADS (SK hynix's KRX share SKHX and its
+/// Nasdaq ADS SKHY), Anthropic's ANT / ANTH.
+const SAME_ASSET: &[(&str, &str)] = &[("MUU", "MU"), ("SNXX", "SNDK"), ("NVDL", "NVDA"), ("SKHY", "SKHX"), ("ANT", "ANTH")];
+
+/// The asset a coin trades, whichever dex lists it and under whichever ticker: "xyz:SOXL" and "io:SOXL" -> "SOXL",
+/// "xyz:SNXX" -> "SNDK".
 pub(crate) fn asset_of(coin: &str) -> &str {
-    coin.split_once(':').map_or(coin, |(_, a)| a)
+    let a = coin.split_once(':').map_or(coin, |(_, a)| a);
+    SAME_ASSET.iter().find(|x| x.0 == a).map_or(a, |x| x.1)
 }
 
 pub(crate) fn can_open(coin: &str, kind: &str, dir: f64, risk: f64) -> bool {
@@ -554,6 +561,7 @@ mod tests {
     fn one_asset_is_held_on_one_dex_only() {
         uncapped();
         assert_eq!((asset_of("xyz:SOXL"), asset_of("io:SOXL"), asset_of("BTC")), ("SOXL", "SOXL", "BTC"));
+        assert_eq!((asset_of("xyz:SNXX"), asset_of("io:SNDK"), asset_of("xyz:MUU"), asset_of("xyz:SOXS")), ("SNDK", "SNDK", "MU", "SOXS"));
         register("xyz:TWNA", "wkd", 10.0, 1.0);
         assert!(!can_open("io:TWNA", "wkd", 1.0, 1.0), "the same fund on another dex");
         assert!(!can_open("io:TWNA", "wick", 1.0, 1.0), "any strategy");

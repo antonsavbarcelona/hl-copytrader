@@ -124,7 +124,8 @@ async fn a_margin_refusal_takes_the_weakest_resting_orders_off_and_tries_once_mo
     };
     crate::venue::set_release(vec![("E2H2".into(), bid2, 1_000.0)]);
     f.with(|s| s.balance_refusals = 1);
-    f.with(|s| s.account_value = Some(0.0));
+    // the fake's one book of positions: the live account's long is not the sub-account's
+    f.with(|s| { s.account_value = Some(0.0); s.positions.clear(); });
     let sub = crate::sub::venue(&v).unwrap();
     let m = crate::sub::Mover::for_test(&f.base, "0x00000000000000000000000000000000000000aa");
     let n = f.with(|s| s.bodies.len());

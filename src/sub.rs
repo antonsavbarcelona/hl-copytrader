@@ -126,15 +126,16 @@ pub(crate) async fn unified(v: &Venue) -> bool {
     v.ex.info(json!({"type": "userAbstraction", "user": v.account})).await.map(|x| x == "unifiedAccount").unwrap_or(false)
 }
 
-/// The sub-account's free USDC and value, and whether it is unified: unified, its spot USDC less the hold and the
-/// value as the live account's is read (`venue::equity_of`); else its perps' withdrawable and account value.
+/// The sub-account's free USDC and value, and whether it is unified: unified, its spot USDC less the hold, and the
+/// spot USDC itself as the value (the open profit in it: 2026-12-05 13:19 $229 with +$167 open, the exchange's
+/// account value $231; `venue::equity_of`'s perps' value + the free read $326 at 13:04 against $260); else its perps'
+/// withdrawable and account value.
 async fn free(v: &Venue) -> Result<(f64, f64, bool)> {
     if unified(v).await {
         let spot = v.ex.info(json!({"type": "spotClearinghouseState", "user": v.account})).await?;
-        let have = spot["balances"].as_array().into_iter().flatten().find(|b| b["coin"] == "USDC")
-            .map_or(0.0, |b| num(&b["total"]) - num(&b["hold"]));
-        let (value, _) = crate::venue::equity_of(&v.ex, &v.account, true).await?;
-        return Ok((have.max(0.0), value, true));
+        let (total, hold) = spot["balances"].as_array().into_iter().flatten().find(|b| b["coin"] == "USDC")
+            .map_or((0.0, 0.0), |b| (num(&b["total"]), num(&b["hold"])));
+        return Ok(((total - hold).max(0.0), total, true));
     }
     let st = v.ex.info(json!({"type": "clearinghouseState", "user": v.account})).await?;
     Ok((num(&st["withdrawable"]), num(&st["marginSummary"]["accountValue"]), false))
@@ -143,7 +144,7 @@ async fn free(v: &Venue) -> Result<(f64, f64, bool)> {
 /// At least `need` $ free on the sub-account `v` before a trade: the shortfall (and `PAD`) sent from the live account's
 /// spot by `m`; Err (the trade skipped) when it is short and nothing may move or the move failed.
 pub(crate) async fn fund(v: &Venue, m: Option<&Mover>, need: f64) -> Result<()> {
-    let (have, value, _) = free(v).await?;
+    let (have, value, _) = room(v).await?;
     set_equity(value);
     if have >= need {
         return Ok(());
@@ -166,7 +167,7 @@ pub(crate) async fn fund(v: &Venue, m: Option<&Mover>, need: f64) -> Result<()> 
             let mut last = None;
             for _ in 0..3 {
                 tokio::time::sleep(std::time::Duration::from_millis(RETRY_MS)).await;
-                if free(v).await.is_ok_and(|(h, _, _)| h >= need) {
+                if room(v).await.is_ok_and(|(h, _, _)| h >= need) {
                     last = None;
                     break;
                 }
@@ -223,15 +224,22 @@ async fn to_stops(v: &Venue) -> Result<f64> {
     }).sum())
 }
 
+/// What is free on the sub-account for new trades and for `held` (the open trades' losses to their stops as the
+/// registry has them, which callers count in their `need` / `keep`): the free USDC less what the open positions lose
+/// from the mark to their resting stops on the exchange (`to_stops`), `held` added back; its value; unified.
+async fn room(v: &Venue) -> Result<(f64, f64, bool)> {
+    let (have, value, unified) = free(v).await?;
+    Ok((have - to_stops(v).await? + held(), value, unified))
+}
+
 /// The sub-account's free USDC over `keep` back to the live account's spot (a move under `MIN_MOVE` not made); the $
 /// moved. Nothing without `m`. Never what the open positions need to reach their resting stops (`to_stops`, from the
 /// exchange: not the registry, not the entry) over `keep` less the open trades' own (`held`): a new trade's room.
 pub(crate) async fn sweep(v: &Venue, m: Option<&Mover>, keep: f64) -> Result<f64> {
-    let (have, value, unified) = free(v).await?;
+    let (have, value, unified) = room(v).await?;
     set_equity(value);
     let Some(m) = m else { return Ok(0.0) };
-    let room = (keep - held()).max(0.0);
-    let x = ((have - keep).min(value - keep).min(have - to_stops(v).await? - room) * 100.0).floor() / 100.0;
+    let x = ((have - keep).min(value - keep) * 100.0).floor() / 100.0;
     if x < MIN_MOVE {
         return Ok(0.0);
     }
@@ -316,7 +324,7 @@ mod tests {
         assert!(unified(&v).await);
         fund(&v, Some(&m), 300.0).await.unwrap();
         assert!(f.with(|s| s.actions.is_empty()), "$569 free there: nothing sent");
-        assert_eq!(equity(), 639.0);
+        assert_eq!(equity(), 637.0, "the spot's USDC");
         assert_eq!(sweep(&v, Some(&m), 50.0).await.unwrap(), 519.0);
         let a = f.with(|s| s.actions.pop().unwrap());
         assert_eq!((a["sourceDex"].as_str(), a["destinationDex"].as_str(), a["amount"].as_str()), (Some("spot"), Some("spot"), Some("519")));
@@ -345,6 +353,25 @@ mod tests {
         // no resting stop: 30% of the $1050 notional held
         f.with(|s| { s.orders.clear(); s.spot_usdc = Some((800.0, 80.0)); });
         assert_eq!(sweep(&v, Some(&m), 20.0).await.unwrap(), 385.0);
+    }
+
+    #[tokio::test]
+    async fn a_new_short_is_not_funded_by_the_open_profit() {
+        // $320 free of it $300 the open short's way to its stop: a new trade needing $100 gets $84 (80 x 1.05) sent
+        let f = FakeHl::start(&[("SBE", 2, 10, 100.0)]).await;
+        f.with(|s| {
+            s.spot_usdc = Some((400.0, 80.0));
+            s.positions.insert("SBE".into(), (-10.0, 100.0));
+            s.mids.insert("SBE".into(), 80.0);
+            s.orders.insert(7, crate::testkit::Order { oid: 7, coin: "SBE".into(), buy: true, px: 110.0, orig: 10.0, left: 10.0,
+                reduce: true, trigger: Some(110.0), status: "open".into() });
+        });
+        let v = venue(&f.venue()).unwrap();
+        let m = Mover::for_test(&f.base, "0x00000000000000000000000000000000000000aa");
+        fund(&v, Some(&m), 100.0).await.unwrap();
+        let a = f.with(|s| s.actions.pop().unwrap());
+        assert_eq!(a["amount"].as_str(), Some("84"));
+        assert_eq!(equity(), 484.0, "the value: the spot's USDC, the move added");
     }
 
     #[tokio::test]

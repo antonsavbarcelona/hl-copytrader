@@ -193,13 +193,45 @@ pub(crate) async fn fund(v: &Venue, m: Option<&Mover>, need: f64) -> Result<()> 
     Ok(())
 }
 
+/// A position with no resting stop on the book is taken to lose this share of its notional (the worst case read).
+const NO_STOP_LOSS: f64 = 0.3;
+
+/// What the positions on `v`'s account lose from the mark to their resting stops (the farthest trigger against each;
+/// none: `NO_STOP_LOSS` of the notional), as the exchange has them now. The free USDC holds each one's open profit, so
+/// a move out leaves the account short of its margin once the price goes back (2026-12-05 13:28: after a restart the
+/// breakout short's sweep, the squeeze shorts not yet in the registry, kept $6 and moved $127 of LINK / ADA / WLD's
+/// +$150 open profit out; at 17:23 a 5% bounce and the exchange liquidated all three, the stops 25% away).
+async fn to_stops(v: &Venue) -> Result<f64> {
+    let st = v.ex.info(json!({"type": "clearinghouseState", "user": v.account})).await?;
+    let pos: Vec<(String, f64, f64)> = st["assetPositions"].as_array().into_iter().flatten().filter_map(|p| {
+        let q = &p["position"];
+        let s = num(&q["szi"]);
+        (s != 0.0).then(|| (q["coin"].as_str().unwrap_or("").to_string(), s, num(&q["positionValue"]) / s.abs()))
+    }).collect();
+    if pos.is_empty() {
+        return Ok(0.0);
+    }
+    let orders = v.ex.info(json!({"type": "frontendOpenOrders", "user": v.account})).await?;
+    let orders = orders.as_array().cloned().unwrap_or_default();
+    Ok(pos.iter().map(|(c, s, mark)| {
+        let worst = orders.iter().filter(|o| o["coin"] == c.as_str() && o["isTrigger"].as_bool() == Some(true)
+                && (o["side"] == "B") == (*s < 0.0))
+            .map(|o| s.abs() * (num(&o["triggerPx"]) - mark) * -s.signum())
+            .filter(|l| *l > 0.0)
+            .fold(None, |a: Option<f64>, l| Some(a.map_or(l, |a| a.max(l))));
+        worst.unwrap_or(NO_STOP_LOSS * s.abs() * mark)
+    }).sum())
+}
+
 /// The sub-account's free USDC over `keep` back to the live account's spot (a move under `MIN_MOVE` not made); the $
-/// moved. Nothing without `m`.
+/// moved. Nothing without `m`. Never what the open positions need to reach their resting stops (`to_stops`, from the
+/// exchange: not the registry, not the entry) over `keep` less the open trades' own (`held`): a new trade's room.
 pub(crate) async fn sweep(v: &Venue, m: Option<&Mover>, keep: f64) -> Result<f64> {
     let (have, value, unified) = free(v).await?;
     set_equity(value);
     let Some(m) = m else { return Ok(0.0) };
-    let x = ((have - keep).min(value - keep) * 100.0).floor() / 100.0;
+    let room = (keep - held()).max(0.0);
+    let x = ((have - keep).min(value - keep).min(have - to_stops(v).await? - room) * 100.0).floor() / 100.0;
     if x < MIN_MOVE {
         return Ok(0.0);
     }
@@ -288,6 +320,31 @@ mod tests {
         assert_eq!(sweep(&v, Some(&m), 50.0).await.unwrap(), 519.0);
         let a = f.with(|s| s.actions.pop().unwrap());
         assert_eq!((a["sourceDex"].as_str(), a["destinationDex"].as_str(), a["amount"].as_str()), (Some("spot"), Some("spot"), Some("519")));
+    }
+
+    #[tokio::test]
+    async fn the_open_profit_is_not_swept_out() {
+        // 2026-12-05: a short in profit, its resting stop far above the mark; the registry empty (a restart)
+        let f = FakeHl::start(&[("SBD", 2, 10, 100.0)]).await;
+        f.with(|s| {
+            s.account_value = Some(5000.0);
+            s.spot_usdc = Some((400.0, 80.0));
+            s.positions.insert("SBD".into(), (-10.0, 100.0));
+            s.mids.insert("SBD".into(), 80.0);
+            s.orders.insert(7, crate::testkit::Order { oid: 7, coin: "SBD".into(), buy: true, px: 110.0, orig: 10.0, left: 10.0,
+                reduce: true, trigger: Some(110.0), status: "open".into() });
+        });
+        let v = venue(&f.venue()).unwrap();
+        let m = Mover::for_test(&f.base, "0x00000000000000000000000000000000000000aa");
+        // $320 free, $300 to the stop from the mark, $20 a new trade's room: nothing out
+        assert_eq!(sweep(&v, Some(&m), 20.0).await.unwrap(), 0.0);
+        assert!(f.with(|s| s.actions.is_empty()));
+        // the mark at 105: $50 to the stop, $250 out
+        f.with(|s| { s.mids.insert("SBD".into(), 105.0); });
+        assert_eq!(sweep(&v, Some(&m), 20.0).await.unwrap(), 250.0);
+        // no resting stop: 30% of the $1050 notional held
+        f.with(|s| { s.orders.clear(); s.spot_usdc = Some((800.0, 80.0)); });
+        assert_eq!(sweep(&v, Some(&m), 20.0).await.unwrap(), 385.0);
     }
 
     #[tokio::test]
